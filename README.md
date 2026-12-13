@@ -11,7 +11,6 @@ Play QQ Music, NetEase Cloud Music, or Spotify through GTA VI's car radio. The m
 - Use a single player or add separate **QQ Music** and **NetEase Music** stations. The tuned station determines the audio and playback controls.
 - See the current title and artist on the radio wheel. QQ Music and NetEase Music have their own station icons.
 - Use configurable keyboard shortcuts, Xbox controller combinations, or DualSense combinations to skip tracks and play or pause.
-- Show Japanese kana as romaji for the in-game font. The original spelling is available through a setting.
 
 ## Install
 
@@ -44,7 +43,7 @@ Dual mode uses two available stock radio-wheel entries. Both desktop apps may st
 
 Set `key_previous`, `key_next`, `key_pause` or `pad_previous`, `pad_next`, `pad_pause` to change the controls. Examples are `key_pause = "Alt+Space"` and `pad_pause = "DPadLeft+RB"`. Use `"off"` to disable a binding. `keyboard_shortcuts = false` and `controller_skip = false` disable each input group.
 
-Other settings include `album_art = true` for album covers, `pause_on_start = false` to let existing desktop playback continue until you tune in, `world_radios = true` to allow nearby radios tuned to the station to play it, and `japanese_text = "original"` to keep the app's original text. An optional `icon_rgba.bin` overrides the primary station icon.
+Other settings include `album_art = true` for album covers, `pause_on_start = false` to let existing desktop playback continue until you tune in, and `world_radios = true` to allow nearby radios tuned to the station to play it. An optional `icon_rgba.bin` overrides the primary station icon.
 
 ## Troubleshooting
 

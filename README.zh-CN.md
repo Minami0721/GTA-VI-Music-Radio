@@ -26,7 +26,7 @@ player = "qqmusic"
 | `player = "qqmusic"`（默认） | QQ Music |
 | `player = "netease"` | NetEase Music |
 | `player = "both"` | QQ Music 和 NetEase Music 各占一个电台位置 |
-| `player = "spotify"` | Spotify（原版来源） |
+| `player = "spotify"` | Spotify |
 
 双电台模式需要轮盘中有两个未用的原版界面位置。两个客户端可以同时打开，实际播放来源随你选中的电台切换，快捷键只发给当前来源。双电台的专辑封面设置作用于 QQ Music。
 
@@ -41,8 +41,6 @@ player = "qqmusic"
 把 `key_previous`、`key_next`、`key_pause` 或 `pad_previous`、`pad_next`、`pad_pause` 写在 `vi_radio.toml` 中即可改键，例如 `key_pause = "Alt+Space"`、`pad_pause = "DPadLeft+RB"`。键盘支持字母、数字、F1–F24、方向键和常用导航键，可搭配 Ctrl、Alt、Shift。手柄支持十字键、四个面键和两侧肩键，组合键最后一个键负责触发。把单个设置写成 `"off"` 可禁用该项。用 `keyboard_shortcuts = false` 或 `controller_skip = false` 可以关闭对应的一组快捷键。改完重启游戏。
 
 ## 显示和播放设置
-
-默认对包含假名的歌名和歌手信息启用日文显示兼容模式。假名转成罗马字，能映射的传统汉字转成简体，并去掉重复的括号别名。可用 `japanese_text = "original"` 恢复客户端上报的原文字形。
 
 可选设置为 `album_art = true`（显示客户端提供的专辑封面）、`pause_on_start = false`（进入游戏前正在播放的音乐可继续在桌面播放），以及 `world_radios = true`（也让场景内调到当前电台的收音机播放）。原版的本地文件响度设置仅在选择 Spotify 时适用。此改版不连接上游的自动更新服务。
 
