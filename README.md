@@ -4,7 +4,7 @@
 
 Play QQ Music, NetEase Cloud Music, or Spotify through GTA VI's car radio. The mod uses the desktop player's Windows media session for track information and playback controls, then feeds that player's audio into the game's radio mixer.
 
-[Download the Windows ZIP](https://github.com/wusheng0103-ui/GTA-VI-Music-Radio/releases/latest)
+[Download the Windows ZIP](https://github.com/Minami0721/GTA-VI-Music-Radio/releases/latest)
 
 ## Features
 
@@ -59,7 +59,7 @@ Use the pinned Rust 1.100.1 MSVC toolchain, Visual Studio C++ Build Tools, and t
 ## Credits and contributors
 
 - **c4k3ss** created **GTA VI Spotify Radio** and its original radio and audio integration. This project is based on [v0.3.2-rc.4](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/tag/v0.3.2-rc.4). [GitHub profile](https://github.com/c4k3ss)
-- **wusheng0103-ui** maintains this adaptation, directs the QQ Music and NetEase support, and tests it in game. [GitHub profile](https://github.com/wusheng0103-ui)
+- **Minami0721** maintains this adaptation, directs the QQ Music and NetEase support, and tests it in game. [GitHub profile](https://github.com/Minami0721)
 - **GPT (OpenAI)** assisted with implementation, troubleshooting, automated testing, and documentation.
 
 The source is distributed under the [MIT license](LICENSE), with the original copyright notice retained. The application logos belong to their respective owners.

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "QQ Music, NetEase Music or Spotify on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp)"
 license = "MIT"
-repository = "https://github.com/wusheng0103-ui/GTA-VI-Music-Radio"
+repository = "https://github.com/Minami0721/GTA-VI-Music-Radio"
 
 [features]
 # research exports for tools/inject.py `call` (memory dumps, text/native logs, watchpoints, the mixer recorder)
