@@ -59,7 +59,6 @@ player = "qqmusic"
 ## 原作者与贡献者
 
 - **c4k3ss** 创作了 GTA VI Spotify Radio，提供原版电台与音频接入。本项目基于 [v0.3.2-rc.4](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/tag/v0.3.2-rc.4)。[GitHub 主页](https://github.com/c4k3ss)
-- **Minami0721** 维护本改版，提出 QQ 音乐和网易云音乐适配需求，并进行游戏内测试。[GitHub 主页](https://github.com/Minami0721)
-- **GPT（OpenAI）** 协助代码实现、排查、自动化测试和文档编写。
+- **Minami0721** 维护本改版，负责实现、故障排除、自动化测试和文档编写。[GitHub 主页](https://github.com/Minami0721)
 
 源码沿用上游的 [MIT 许可证](LICENSE)，保留原始版权声明。客户端图标归各自的权利人所有。

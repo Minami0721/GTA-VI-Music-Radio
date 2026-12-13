@@ -58,7 +58,6 @@ Use the pinned Rust 1.100.1 MSVC toolchain, Visual Studio C++ Build Tools, and t
 ## Credits and contributors
 
 - **c4k3ss** created **GTA VI Spotify Radio** and its original radio and audio integration. This project is based on [v0.3.2-rc.4](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/tag/v0.3.2-rc.4). [GitHub profile](https://github.com/c4k3ss)
-- **Minami0721** maintains this adaptation, directs the QQ Music and NetEase support, and tests it in game. [GitHub profile](https://github.com/Minami0721)
-- **GPT (OpenAI)** assisted with implementation, troubleshooting, automated testing, and documentation.
+- **Minami0721** maintains this adaptation and is responsible for implementation, troubleshooting, automated testing, and documentation. [GitHub profile](https://github.com/Minami0721)
 
 The source is distributed under the [MIT license](LICENSE), with the original copyright notice retained. The application logos belong to their respective owners.
