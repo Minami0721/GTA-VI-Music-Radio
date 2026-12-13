@@ -258,6 +258,16 @@ pub fn sound_id() -> u32 {
     if clone == 0 { 0x10000 } else { unsafe { core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16) as u32 } }
 }
 
+pub fn switch_station() {
+    FEED.store(false, Ordering::SeqCst);
+    CLONE.store(crate::setup::active_clone(), Ordering::SeqCst);
+}
+
+pub fn reset_capture() {
+    R.store(W.load(Ordering::Acquire), Ordering::Relaxed);
+    PRIMED.store(false, Ordering::Relaxed);
+}
+
 /// Headroom (dB) of the carrier song our audio last went out on; NaN before the first block.
 pub fn carrier_db() -> f32 { f(&CARRIER_DB) }
 
@@ -341,10 +351,25 @@ unsafe fn replace(wp: usize) {
     let clone = CLONE.load(Ordering::Relaxed);
     if clone == 0 { return; }
     let target = core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16);
-    if target == 0xffff || core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16) != target { return; }
+    let sid = core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16);
+    if sid == 0xffff { return; }
+    let active = sid == target;
+    if !active {
+        let alternate = [crate::setup::CLONE.load(Ordering::Relaxed), crate::setup::SECOND_CLONE.load(Ordering::Relaxed)];
+        if !alternate.into_iter().any(|station| station != 0 && station != clone &&
+            core::ptr::read_unaligned((station + ST_SOUND_ID) as *const u16) == sid) { return; }
+    }
     let image = IMAGE.load(Ordering::Relaxed);
     let g = rq(image + G_OUT); if g == 0 { return; }
     let ob = rq(g + OUT_BUFS); if ob == 0 { return; }
+    if !active {
+        let channels = (core::ptr::read_unaligned((wp + WP_CHANNELS) as *const u16) as usize).min(8);
+        for ch in 0..channels {
+            let slot = core::ptr::read_unaligned((wp + WP_SLOTS + 2 * ch) as *const u16);
+            if slot != 0xffff { core::ptr::write_bytes((ob + slot as usize * 0x400) as *mut f32, 0, FRAMES); }
+        }
+        return;
+    }
     let a = rq(image + G_AUDIO); if a == 0 { return; }
     let tick = rd(a + AUDIO_TICK);
     HITS.fetch_add(1, Ordering::Relaxed);
@@ -370,7 +395,7 @@ unsafe fn replace(wp: usize) {
     // heard twice while the next song starts
     let muted = !lost && wp == MUTE_WP.load(Ordering::Relaxed);
     if muted { MUTED.fetch_add(1, Ordering::Relaxed); }
-    let blk: &[f32; FRAMES * 3] = if lost || muted { &SILENT } else { &(*cell)[par] };
+    let blk: &[f32; FRAMES * 3] = if lost || muted || !FEED.load(Ordering::Acquire) { &SILENT } else { &(*cell)[par] };
     // the game will play this wave player at -headroom: raise our block by it (per wave player: two of the station's
     // can overlap at a song change, each with its own song's headroom)
     let h = core::ptr::read_unaligned((wp + WP_HEADROOM) as *const f32);
@@ -497,31 +522,15 @@ pub fn stats() -> String {
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----
 
-fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
+use crate::player::Player;
 
-pub(crate) fn spotify_pids() -> Vec<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return out; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    out
+fn vol_file(player: Player) -> std::path::PathBuf {
+    crate::our_dir().join(format!("vi_radio_{}_volume.txt", player.key()))
 }
 
-/// Every audio session of a Spotify process on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
-    let pids = spotify_pids();
+/// Audio sessions in the selected player tree across active output devices.
+unsafe fn player_sessions(player: Player, root: Option<u32>) -> Vec<ISimpleAudioVolume> {
+    let pids = player.audio_pids(root);
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
@@ -541,27 +550,28 @@ unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
 }
 
 /// Spotify's volume while it plays through the game. Owned by the link thread.
-pub struct SpotifyVolume {
+pub struct PlayerVolume {
+    player: Player,
     /// the volume (and Spotify's own mute) to put back, saved when we first lowered it; None = we have not lowered it
     saved: Option<(f32, bool)>,
     restore_due: Option<Instant>,
-    last_check: Option<Instant>,
+    last_check: Option<(u32, Instant)>,
 }
 
-impl SpotifyVolume {
+impl PlayerVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
-    pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None };
+    pub fn new(player: Player) -> Self {
+        let mut s = Self { player, saved: None, restore_due: None, last_check: None };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
-        if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
+        if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file(player))) {
             let (v, m) = parse_saved(&t);
             s.saved = Some((v, m));
-            log(&format!("inject: Spotify volume was left lowered (crash?); putting back {v:.2}"));
+            log(&format!("inject: {} volume was left lowered; putting back {v:.2}", player.name()));
             // take the file over: an older guard still waiting for Spotify then leaves it alone. Our guard first, so
             // a crash in between still has one (the old guard until the write, ours after it)
-            spawn_guard();
-            let _ = std::fs::write(vol_file(), saved_line(v, m));
+            spawn_guard(player);
+            let _ = std::fs::write(vol_file(player), saved_line(v, m));
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
@@ -571,13 +581,14 @@ impl SpotifyVolume {
     /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
     /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
     /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
-        if on {
+    pub fn tick(&mut self, capture: Option<u32>, grace: bool, playing: bool) {
+        if let Some(pid) = capture {
             self.restore_due = None;
             // (re)lower every 2 s at most: Spotify makes its session when it starts playing, and a user may raise it
-            if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
-            self.last_check = Some(Instant::now());
-            unsafe { self.lower(playing); }
+            if self.last_check.is_some_and(|(previous, t)| previous == pid && t.elapsed() < Duration::from_secs(2))
+                && FEED.load(Ordering::Relaxed) { return; }
+            self.last_check = Some((pid, Instant::now()));
+            unsafe { self.lower(pid, playing); }
         } else if grace && self.saved.is_some() {
             self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
         } else {
@@ -590,48 +601,63 @@ impl SpotifyVolume {
         }
     }
 
-    unsafe fn lower(&mut self, playing: bool) {
-        let sess = spotify_sessions();
-        if sess.is_empty() { return; }
+    unsafe fn lower(&mut self, pid: u32, playing: bool) {
+        let sess = player_sessions(self.player, Some(pid));
+        if sess.is_empty() { FEED.store(false, Ordering::SeqCst); return; }
         let mut changed = false;
+        let mut ready = true;
         for v in &sess {
-            let Ok(cur) = v.GetMasterVolume() else { continue };
+            let Ok(cur) = v.GetMasterVolume() else { ready = false; continue };
             // muted (in the volume mixer) silences the capture too: unmute while we play, mute again after
-            let Ok(muted) = v.GetMute().map(|b| b.as_bool()) else { continue };
+            let Ok(muted) = v.GetMute().map(|b| b.as_bool()) else { ready = false; continue };
             if cur > V_LOW * 1.5 || muted {
                 if self.saved.is_none() {
                     // never lower without the recovery file: no lock now, try again at the next tick
                     let Some(_lock) = FileLock::take() else { return };
                     let keep = cur;
                     // no file = nothing could put the volume back after the game exits: then do not lower at all
-                    if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted)) {
-                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
+                    if let Err(e) = std::fs::write(vol_file(self.player), saved_line(keep, muted)) {
+                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); player volume stays unchanged")); }
                         return;
                     }
                     self.saved = Some((keep, muted));
-                    spawn_guard();
+                    spawn_guard(self.player);
                 }
             }
             if cur > V_LOW * 1.5 || muted {
-                if v.SetMasterVolume(V_LOW, std::ptr::null()).is_err() { continue; }
+                if v.SetMasterVolume(V_LOW, std::ptr::null()).is_err() { ready = false; continue; }
                 changed = true;
             }
-            if muted && v.SetMute(false, std::ptr::null()).is_ok() { changed = true; }
+            if muted {
+                if v.SetMute(false, std::ptr::null()).is_ok() { changed = true; } else { ready = false; }
+            }
         }
         if changed {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+            log(&format!("inject: {} lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.player.name(), self.saved.map_or(1.0, |s| s.0)));
         }
         COMP.store((1.0 / V_LOW).to_bits(), Ordering::SeqCst);
-        if !FEED.swap(true, Ordering::SeqCst) { log("inject: feeding on"); }
+        if !FEED.swap(ready, Ordering::SeqCst) && ready { log("inject: feeding on"); }
     }
 
     fn restore_now(&mut self) {
         FEED.store(false, Ordering::SeqCst);
         COMP.store(1f32.to_bits(), Ordering::SeqCst);
+        self.restore_volume();
+    }
+
+    // A tuning change may occur while the old player's audio session is being recreated.
+    // Retry its saved volume without stopping the capture for the newly selected station.
+    pub fn recover_inactive(&mut self) {
+        if self.saved.is_some() && self.restore_due.is_none_or(|t| Instant::now() >= t) {
+            self.restore_volume();
+        }
+    }
+
+    fn restore_volume(&mut self) {
         let (v, muted) = self.saved.unwrap_or((1.0, false));
-        let sess = unsafe { spotify_sessions() };
+        let sess = unsafe { player_sessions(self.player, None) };
         let lock = FileLock::take();
         // Spotify closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
         // way: keep the file and try again in 5 s
@@ -640,10 +666,10 @@ impl SpotifyVolume {
             return;
         }
         self.saved = None;
-        let _ = std::fs::remove_file(vol_file());
+        let _ = std::fs::remove_file(vol_file(self.player));
         drop(lock);
         self.restore_due = None;
-        log(&format!("inject: Spotify volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len()));
+        log(&format!("inject: {} volume back to {v:.2}{} ({} sessions)", self.player.name(), if muted { ", muted" } else { "" }, sess.len()));
     }
 
     /// Link thread exit (unload): put the volume back now.
@@ -653,7 +679,7 @@ impl SpotifyVolume {
     }
 }
 
-impl Drop for SpotifyVolume {
+impl Drop for PlayerVolume {
     /// A panic in the link thread (lib.rs log_panics) unwinds past link.rs's shutdown(): put the volume back here, or
     /// Spotify stays at -80 dB until the game exits and the exit guard does it. COM is still up on the thread then.
     /// A failed put-back (Spotify between sessions, an audio device change, the file lock busy) is normally tried
@@ -666,7 +692,7 @@ impl Drop for SpotifyVolume {
             std::thread::sleep(Duration::from_secs(1));
             self.restore_now();
         }
-        if self.saved.is_some() { log("inject: Spotify volume not put back; the exit guard does it when the game exits"); }
+        if self.saved.is_some() { log("inject: player volume will be restored by the exit guard"); }
     }
 }
 
@@ -792,9 +818,12 @@ mod tests {
 unsafe fn put_back(sess: &[ISimpleAudioVolume], v: f32, muted: bool) -> bool {
     let mut ok = true;
     for s in sess {
-        if muted && s.SetMute(true, std::ptr::null()).is_err() { ok = false; continue; }
         match s.GetMasterVolume() {
-            Ok(cur) => { if cur <= V_LOW * 1.5 && s.SetMasterVolume(v, std::ptr::null()).is_err() { ok = false; } }
+            Ok(cur) if cur <= V_LOW * 1.5 => {
+                if muted && s.SetMute(true, std::ptr::null()).is_err() { ok = false; continue; }
+                if s.SetMasterVolume(v, std::ptr::null()).is_err() { ok = false; }
+            }
+            Ok(_) => {}
             Err(_) => { ok = false; }
         }
     }
@@ -809,22 +838,23 @@ unsafe fn put_back(sess: &[ISimpleAudioVolume], v: f32, muted: bool) -> bool {
 // there (we never put it back), restores it. One guard per game process (named mutex).
 
 static WRITE_WARNED: AtomicBool = AtomicBool::new(false);
-static GUARD_SPAWNED: AtomicBool = AtomicBool::new(false);
+static GUARD_SPAWNED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
-fn spawn_guard() {
-    if GUARD_SPAWNED.swap(true, Ordering::SeqCst) { return; }
+fn spawn_guard(player: Player) {
+    let spawned = &GUARD_SPAWNED[player.index()];
+    if spawned.swap(true, Ordering::SeqCst) { return; }
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let dll = crate::our_path();
     let rundll = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("rundll32.exe");
-    let args = format!("\"{}\",vi_guard {}", dll.display(), std::process::id());
+    let args = format!("\"{}\",vi_guard {} {}", dll.display(), std::process::id(), player.key());
     let spawn = |flags: u32| std::process::Command::new(&rundll).raw_arg(&args).creation_flags(flags)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
     // out of the game's job object if it has one (a kill-on-close job would end the guard with the game)
     match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(CREATE_NO_WINDOW)) {
         Ok(c) => log(&format!("inject: exit guard started (pid {})", c.id())),
-        Err(e) => { log(&format!("inject: exit guard could not start: {e}")); GUARD_SPAWNED.store(false, Ordering::SeqCst); }
+        Err(e) => { log(&format!("inject: exit guard could not start: {e}")); spawned.store(false, Ordering::SeqCst); }
     }
 }
 
@@ -835,8 +865,10 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
     use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
     if cmd.is_null() { return; }
     let line = std::ffi::CStr::from_ptr(cmd as *const std::ffi::c_char).to_string_lossy().into_owned();
-    let Ok(pid) = line.trim().parse::<u32>() else { return };
-    let name: Vec<u16> = format!("Local\\vi_radio_guard_{pid}").encode_utf16().chain(Some(0)).collect();
+    let mut args = line.split_whitespace();
+    let Some(pid) = args.next().and_then(|arg| arg.parse::<u32>().ok()) else { return };
+    let Some(player) = args.next().and_then(Player::parse) else { return };
+    let name: Vec<u16> = format!("Local\\vi_radio_guard_{pid}_{}", player.key()).encode_utf16().chain(Some(0)).collect();
     let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
     if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS { return; }
     let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
@@ -852,7 +884,7 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
     for _ in 0..2400 {
         let done = match FileLock::take() {
             None => false, // busy: try again after the sleep
-            Some(_lock) => match std::fs::read_to_string(vol_file()) {
+            Some(_lock) => match std::fs::read_to_string(vol_file(player)) {
                 Err(_) => true,
                 // a newer game took the file over (it lowered Spotify itself, or adopted this one): its guard handles it
                 Ok(t) if saved_owner(&t).is_some_and(|o| o != pid) => {
@@ -861,11 +893,11 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
                 }
                 Ok(t) => {
                     let (v, muted) = parse_saved(&t);
-                    let sess = spotify_sessions();
+                    let sess = player_sessions(player, None);
                     let ok = !sess.is_empty() && put_back(&sess, v, muted);
                     if ok {
-                        let _ = std::fs::remove_file(vol_file());
-                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}"));
+                        let _ = std::fs::remove_file(vol_file(player));
+                        log(&format!("guard: game {pid} exited with {} lowered; volume back to {v:.2}", player.name()));
                     }
                     ok
                 }

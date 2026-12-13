@@ -12,7 +12,7 @@ use windows::Graphics::Imaging::{
     ColorManagementMode, ExifOrientationMode,
 };
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as Props;
-use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream, IRandomAccessStream};
+use windows::Storage::Streams::{DataReader, IRandomAccessStream};
 use windows_core::Interface;
 
 /// When a song's cover is read, after the song is seen. The last read decides "no cover".
@@ -37,6 +37,12 @@ impl Art {
     pub fn new(on: bool) -> Self {
         if on { log("art: album_art = true: the wheel icon shows the song's album cover"); }
         Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.key.clear();
+        self.started = None;
+        if self.on && crate::icon::art_target().is_some() { crate::icon::show_art(None); }
     }
 
     /// A read is due now (the link loop wakes up for it). Only in the song's read window: a tick that never gets to
@@ -104,32 +110,6 @@ fn thumbnail(props: &Props) -> windows::core::Result<Option<(u64, IRandomAccessS
     Ok(Some((h, stream.cast()?)))
 }
 
-/// Decode the built-in station PNG on the calling thread, preserving its transparency.
-/// The startup thread does not otherwise use COM; balance our initialization after all WinRT objects drop.
-pub(crate) fn decode_icon(bytes: &[u8]) -> windows::core::Result<Option<Vec<u8>>> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if initialized == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-        // A development caller may already be STA. Keep its apartment and decode on a fresh MTA worker instead.
-        let failed = |message: String| windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), message);
-        return std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new().name("icon decode".to_string())
-                .spawn_scoped(scope, || decode_icon(bytes)).map_err(|e| failed(format!("icon worker: {e}")))?;
-            worker.join().map_err(|_| failed("icon worker panicked".to_string()))?
-        });
-    }
-    initialized.ok()?;
-    struct Apartment;
-    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
-    let _apartment = Apartment;
-    let stream = InMemoryRandomAccessStream::new()?;
-    let writer = DataWriter::CreateDataWriter(&stream)?;
-    writer.WriteBytes(bytes)?;
-    writer.StoreAsync()?.join()?;
-    writer.DetachStream()?;
-    decode(&stream.cast()?, false)
-}
-
 /// A picture as 256x256 RGBA8, row-major (None: no usable picture).
 fn decode(stream: &IRandomAccessStream, opaque: bool) -> windows::core::Result<Option<Vec<u8>>> {
     stream.Seek(0)?;
@@ -170,20 +150,6 @@ fn hash(px: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn embedded_icon_from_sta() {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
-        struct Apartment;
-        impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
-        let _apartment = Apartment;
-        let pixels = decode_icon(include_bytes!("../../assets/icon.png")).unwrap().unwrap();
-        assert_eq!(pixels.len(), crate::icon::PIXELS);
-        // The helper must leave the caller's STA initialized, without changing its apartment.
-        assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, windows::core::HRESULT(1));
-        unsafe { CoUninitialize(); }
-    }
 
     #[test]
     fn crops_to_the_middle_square() {

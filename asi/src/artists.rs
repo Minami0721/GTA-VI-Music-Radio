@@ -213,7 +213,7 @@ fn spotify_windows() -> Vec<isize> {
         }
         1
     }
-    let mut f = Found { pids: crate::inject::spotify_pids(), out: Vec::new() };
+    let mut f = Found { pids: crate::player::Player::Spotify.exe_pids(), out: Vec::new() };
     if f.pids.is_empty() { return Vec::new(); }
     unsafe { EnumWindows(Some(each), &mut f as *mut Found as LPARAM); }
     f.out.sort_by_key(|&(visible, _)| !visible);

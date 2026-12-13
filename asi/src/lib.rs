@@ -27,6 +27,8 @@ pub mod icon;
 pub mod songs;
 pub mod silence;
 pub mod link;
+mod player;
+mod japanese;
 pub mod artists;
 pub mod dance;
 pub mod beat;
@@ -34,7 +36,6 @@ pub mod inject;
 pub mod loud;
 pub mod files;
 pub mod art;
-pub mod update;
 pub mod pad;
 mod hidpad;
 
@@ -268,22 +269,12 @@ fn start_up() -> u32 { unsafe {
         return 1;
     }
     INSTANCE = h; ACTIVE.store(true, Ordering::SeqCst);
-    // the game image, by its code. A process with none (a launcher that also loads .asi files) never gets past this and
-    // is not counted as a start by the updater. A runtime's image module with other code for a minute: another build.
-    let mut booted = false;
+    // Find the game image by its code. A runtime's image module with other code for a minute is another build.
     let mut other_since: Option<std::time::Instant> = None;
     let mut waited_logged = false;
     let t0 = std::time::Instant::now();
     let (base, _size) = loop {
-        let scan = scan_modules();
-        if !booted && !matches!(scan, Scan::Nothing) {
-            booted = true;
-            // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
-            if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
-            // the update check (vi_radio.toml auto_update / auto_update_rc) on its own thread: nothing waits for it
-            update::launch();
-        }
-        match scan {
+        match scan_modules() {
             Scan::Game { base, size, name, sig } => {
                 log(&format!("game image {name} at {base:#x} size {size:#x}: code of build 1.0.2.1 ({}/{} sites)", sig.0, sig.1));
                 if let Ok(mut f) = FOUND.lock() { *f = Some((base, size)); }
@@ -294,7 +285,6 @@ fn start_up() -> u32 { unsafe {
                 if since.elapsed().as_secs() >= 60 {
                     log(&format!("unsupported game build: {name} has other code ({}/{} sites of the Xbox build 1.0.2.1); \
                                   nothing patched, the radio stays as it is", sig.0, sig.1));
-                    update::on_unsupported();
                     RUNNING.store(false, Ordering::SeqCst);
                     return 1;
                 }
@@ -308,7 +298,8 @@ fn start_up() -> u32 { unsafe {
     log(&format!("image header timestamp {ts:#x}{}", if ts == GAME_TIMESTAMP { "" } else { " (not 1.0.2.1's; edited by the runtime?)" }));
     BUILD_OK.store(true, Ordering::SeqCst);
     let Some(r) = wait_ready(base) else { log("start-up stopped (unload requested or radio object gone)"); RUNNING.store(false, Ordering::SeqCst); return 1; };
-    if !update::on_start() { RUNNING.store(false, Ordering::SeqCst); return 1; }
+    let player = player::Player::current();
+    log(&format!("player: {} ({})", player.name(), player.key()));
     let mut s = String::new();
     let _ = write!(s, "radio object {:#x}: stations {} wheel {} current {:#x} radio_on {}", r, game::station_count(r),
                    game::wheel_count(r), game::current_station(r), game::radio_on(r));
@@ -320,18 +311,29 @@ fn start_up() -> u32 { unsafe {
     }
     IMAGE.store(base, Ordering::SeqCst);
     // step 2: the v1 recipe in-process
+    let second = player::Player::secondary().and_then(|p| {
+        setup::second_row(r).map(|row| (p, row)).or_else(|| {
+            log("UI: dual mode needs two unused wheel rows with different labels");
+            None
+        })
+    });
     let Some(clone) = retry("add_station", 30, 2, || setup::add_station(r)) else { RUNNING.store(false, Ordering::SeqCst); return 1; };
-    // the music guard first: self-contained, survives unloads (see silence.rs); covers the old 0x219a62 call-site hook too
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     retry("patch_ui", 30, 2, || setup::patch_ui(r));
-    if retry("set_name", 6, 10, || setup::set_name("Spotify")).is_some() { game::set_changed(r); }
+    if retry("prepare_name", 6, 10, || setup::prepare_name(player.name())).is_some() { game::set_changed(r); }
+    if let Some((p, row)) = second {
+        match setup::add_second(r, row, p.name()) {
+            Ok(_) => if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); },
+            Err(e) => log(&format!("UI: second station unavailable: {e}")),
+        }
+    }
     // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
     if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
     // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
     beat::start();
-    // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
+    // step 3: the wheel icon (embedded pixels, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // The slot swap follows in the loop at the end (icon::keep).
     retry("icon", 24, 5, || match icon::vi_icon_install(std::ptr::null()) {
         0 => Ok(()),
@@ -352,8 +354,6 @@ fn start_up() -> u32 { unsafe {
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
     link::start();
-    // self-update from GitHub releases (installed copies only, see update.rs)
-    update::start();
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {
@@ -379,6 +379,7 @@ pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _: *mut cor
         link::on_detach();
         #[cfg(feature = "dev")] { watch::vi_watch_clear(std::ptr::null()); natlog::vi_natlog_off(std::ptr::null()); }
         songs::teardown();
+        setup::restore_name();
         dance::teardown(IMAGE.load(Ordering::SeqCst));
         inject::teardown(); // before silence: it sets the guard back to blocking
         silence::teardown();

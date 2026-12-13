@@ -3,24 +3,43 @@
 //! What the clone's music streams do is silence.rs's and inject.rs's business.
 use crate::game::*;
 use crate::log;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE,
     PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub const RC_HASH: u32 = 0xF60CF1EA;   // joaat("vip_radio_custom")
+const SECOND_HASH: u32 = 0x2e2bf3a0; // second local-player station
 pub const TEMPLATE: u32 = 0xa7e557a1;  // VCRR
 pub const NAME_DONOR: u32 = 0xFD094486; // UI table row we repurpose (off-wheel station here)
-pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
+pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault", used to find a model for our text objects
 pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
 pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
 pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00; // label buffer inside the clone page (radio_link.py writes it too)
 
 pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
+pub static SECOND_CLONE: AtomicUsize = AtomicUsize::new(0);
+pub static SECOND_ICON: AtomicU64 = AtomicU64::new(0);
 pub static TEXT_OBJ: AtomicUsize = AtomicUsize::new(0);
-static TEXT_PTR_OLD: AtomicUsize = AtomicUsize::new(0);
+static TEXT_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static LABELS_WRITTEN: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+pub fn player_for(station: usize) -> Option<crate::player::Player> {
+    if station == 0 { return None; }
+    if station == CLONE.load(Ordering::Relaxed) { return Some(crate::player::Player::current()); }
+    if station == SECOND_CLONE.load(Ordering::Relaxed) { return crate::player::Player::secondary(); }
+    None
+}
+
+pub fn active_clone() -> usize {
+    if crate::player::Player::secondary() == Some(crate::player::Player::active()) {
+        SECOND_CLONE.load(Ordering::Relaxed)
+    } else {
+        CLONE.load(Ordering::Relaxed)
+    }
+}
 
 #[inline] unsafe fn wq(a: usize, v: usize) { core::ptr::write_unaligned(a as *mut usize, v) }
 #[inline] unsafe fn wd(a: usize, v: u32) { core::ptr::write_unaligned(a as *mut u32, v) }
@@ -55,7 +74,11 @@ pub unsafe fn text_known() -> bool { text_at_known(VAULT_KEY).is_some() }
 
 /// Clone the template into a fresh page and insert it at the end of the wheel. Returns the clone address.
 pub unsafe fn add_station(r: usize) -> Result<usize, String> {
-    if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
+    add_clone(r, RC_HASH, &CLONE)
+}
+
+unsafe fn add_clone(r: usize, hash: u32, target: &AtomicUsize) -> Result<usize, String> {
+    if let Some((i, s)) = find_in_list(r, hash) { target.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
     let (ti, tpl) = find_in_list(r, TEMPLATE).ok_or("template station (VCRR) not in the list")?;
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;
     if !ok { return Err("template self pointers do not match the known layout".into()); }
@@ -83,18 +106,72 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     st[0x350..0x360].fill(0); st[0x368..0x3a0].fill(0); wq(page + 0x3a0, 0xbff0000000000000);
     st[0x3e7..0x60a].fill(0); wd(page + ST_SLOT, 0xffffffff);
     // asset: our hash, no tracks, no refs
-    wd(page + AS_OFF + 8, RC_HASH);
+    wd(page + AS_OFF + 8, hash);
     if alen > 0x48 { wd(page + AS_OFF + 0x3c, 0); a[0x40..alen].fill(0); }
     wd(page + AS_OFF + 0x38, 0); wd(page + AS_OFF + 0x14, 0xffffffff); a[0x18..0x40].fill(0);
     wd(page + AS_OFF + 0x2c, 0xffffffff); // no stereo submix effect (0 is not "none"; matters once the station plays, item 3)
     log(&format!("clone page {page:#x} from template wheel[{ti}] {tpl:#x} (asset {alen:#x} bytes)"));
-    CLONE.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
+    target.store(page, Ordering::SeqCst);   // before the insert: the hook must already know it
     // list insert: list[count] = list[wheel]; count+1; list[wheel] = clone; wheel+1; changed
     let l = r + O_LIST;
     wq(l + 8 * count, rq(l + 8 * wheel)); wd(r + O_COUNT, (count + 1) as u32);
     wq(l + 8 * wheel, page); wd(r + O_WHEEL, (wheel + 1) as u32); wd(r + O_CHANGE, 1);
     log(&format!("custom station inserted at wheel slot {wheel}; count {count}->{}", count + 1));
     Ok(page)
+}
+
+pub struct SecondRow { row: usize, key: u32, icon: u64 }
+
+/// Both entries used in dual mode were absent from the original wheel. The primary uses
+/// the Vault label, and the secondary keeps the other stock label key for the native resolver.
+pub unsafe fn second_row(r: usize) -> Option<SecondRow> {
+    let tab = rq(r + O_TAB);
+    let count = (rd(r + O_TAB_CNT) & 0xffff) as usize;
+    if tab == 0 { return None; }
+    let mut donor = None;
+    let mut vault = None;
+    for i in 0..count {
+        let row = tab + i * 0x18;
+        let hash = rd(row);
+        if hash == NAME_DONOR { donor = Some(row); }
+        if hash != NAME_DONOR && rd(row + 4) == VAULT_KEY {
+            let on_wheel = (0..wheel_count(r) as usize).any(|i| {
+                let station = station_at(r, i);
+                station != 0 && station_hash(station) == hash
+            });
+            if !on_wheel { vault = Some(row); }
+        }
+    }
+    let donor = donor?;
+    Some(SecondRow { row: vault?, key: rd(donor + 4), icon: rq(donor + 8) as u64 })
+}
+
+pub unsafe fn add_second(r: usize, row: SecondRow, name: &str) -> Result<usize, String> {
+    let primary = TEXT_OBJ.load(Ordering::Acquire);
+    if primary == 0 { return Err("primary station has no text model".into()); }
+    // A donor row can use a display key different from its station hash. The hash is
+    // also registered for Thrillbilly in this title, so resolve it if the row key is unavailable.
+    let entry = TEXT_ENTRY.load(Ordering::Relaxed);
+    let vtable = rq(primary);
+    let alternate_key = if row.key == NAME_DONOR { 0 } else { NAME_DONOR };
+    let (key, model) = [row.key, alternate_key].into_iter()
+        .find_map(|key| secondary_model(key, vtable, entry).map(|model| (key, model)))
+        .ok_or("no independent native label for the NetEase station")?;
+    let primary_row = wheel_row(r).ok_or("primary wheel row is unavailable")?;
+    let clone = add_clone(r, SECOND_HASH, &SECOND_CLONE)?;
+    write_label_objects(model, clone + NAME_OFF, name, false)?;
+    wd(row.row, SECOND_HASH);
+    wd(row.row + 4, key);
+    let icon = if row.icon != 0 && row.icon != crate::icon::VAULT_ICON_KEY {
+        SECOND_ICON.store(row.icon, Ordering::Release);
+        row.icon
+    } else {
+        rq(primary_row + 8) as u64
+    };
+    wq(row.row + 8, icon as usize);
+    set_changed(r);
+    log(&format!("UI: second station {name} at row {:#x}, key {key:#x}, icon {icon:#x}", row.row));
+    Ok(clone)
 }
 
 /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
@@ -113,6 +190,14 @@ pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
     Ok(())
 }
 
+pub unsafe fn wheel_row(r: usize) -> Option<usize> {
+    if r == 0 { return None; }
+    let tab = rq(r + O_TAB);
+    let count = (rd(r + O_TAB_CNT) & 0xffff) as usize;
+    if tab == 0 { return None; }
+    (0..count).map(|i| tab + i * 0x18).find(|&row| rd(row) == RC_HASH)
+}
+
 /// Find the text key table entry {u32 key, u32 0, u64 obj} for VAULT_KEY whose obj -> {vtable, char* "The Vault"}.
 unsafe fn find_text_obj(key: u32) -> Option<usize> {
     if let Some(obj) = text_at_known(key) { log("text object found at the known address"); return Some(obj); }
@@ -126,7 +211,9 @@ unsafe fn text_at_known(key: u32) -> Option<usize> {
     let e = copy::<16>(KNOWN_ENTRY)?;
     if u32::from_le_bytes(e[0..4].try_into().ok()?) != key || u32::from_le_bytes(e[4..8].try_into().ok()?) != 0 { return None; }
     let obj = usize::from_le_bytes(e[8..16].try_into().ok()?);
-    vault_text_obj(obj)
+    let obj = vault_text_obj(obj)?;
+    TEXT_ENTRY.store(KNOWN_ENTRY, Ordering::Relaxed);
+    Some(obj)
 }
 
 /// `N` bytes at `a` in this process, copied with ReadProcessMemory: None (not a fault inside the game) when that
@@ -144,8 +231,9 @@ unsafe fn vault_text_obj(obj: usize) -> Option<usize> {
     if obj <= 0x10000 { return None; }
     let sp = usize::from_le_bytes(copy::<8>(obj + 8)?);
     if sp <= 0x10000 { return None; }
-    let s = copy::<10>(sp)?;
-    (s == *b"The Vault\0" || s.starts_with(b"Spotify")).then_some(obj)
+    const LABELS: [&[u8]; 2] = [b"The Vault\0", "藏金窟\0".as_bytes()];
+    let s = copy::<14>(sp)?;
+    LABELS.iter().any(|label| s.starts_with(label)).then_some(obj)
 }
 
 /// The Vault's text entry is somewhere in memory (a scan: see find_text_scan). For hosts that do not keep it at
@@ -156,6 +244,10 @@ pub unsafe fn text_scan_finds() -> bool { find_text_scan(VAULT_KEY).is_some() }
 /// out in chunks with ReadProcessMemory, which fails on memory the game frees while we read (this runs while the game
 /// is still loading) instead of faulting inside the game process.
 unsafe fn find_text_scan(key: u32) -> Option<usize> {
+    find_text_scan_with(key, |obj| vault_text_obj(obj).is_some())
+}
+
+unsafe fn find_text_scan_with(key: u32, valid: impl Fn(usize) -> bool) -> Option<usize> {
     const CHUNK: usize = 1 << 20;
     let proc = GetCurrentProcess();
     let mut buf = vec![0u8; CHUNK + 16];
@@ -175,7 +267,10 @@ unsafe fn find_text_scan(key: u32) -> Option<usize> {
                     let p = buf.as_ptr().add(i);
                     if core::ptr::read_unaligned(p as *const u32) == key && core::ptr::read_unaligned(p.add(4) as *const u32) == 0 {
                         let obj = core::ptr::read_unaligned(p.add(8) as *const usize);
-                        if let Some(obj) = vault_text_obj(obj) { return Some(obj); }
+                        if valid(obj) {
+                            TEXT_ENTRY.store(base + off + i, Ordering::Relaxed);
+                            return Some(obj);
+                        }
                     }
                     i += 8; // entries are 8-aligned
                 }
@@ -187,19 +282,132 @@ unsafe fn find_text_scan(key: u32) -> Option<usize> {
     None
 }
 
-/// Point The Vault's text object at the clone page's label buffer holding `text`.
-pub unsafe fn set_name(text: &str) -> Result<usize, String> {
+unsafe fn secondary_model(key: u32, vtable: usize, entry: usize) -> Option<usize> {
+    if key == 0 || key == VAULT_KEY { return None; }
+    let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    let info_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    if entry == 0 || VirtualQuery(entry as *const _, &mut region, info_size) == 0 { return None; }
+    let allocation = region.AllocationBase;
+    // Localized names are in nearby chunks of the same arena. On VODKA, the Thrillbilly
+    // entry lies in a different committed region from the Vault entry.
+    let mut address = (allocation as usize).max(entry.saturating_sub(4 << 20)) & !7;
+    let limit = entry + (4 << 20);
+    let mut table = vec![0u8; (1 << 20) + 8];
+    while address < limit {
+        if VirtualQuery(address as *const _, &mut region, info_size) == 0 || region.AllocationBase != allocation { break; }
+        let end = (region.BaseAddress as usize + region.RegionSize).min(limit);
+        if end <= address { break; }
+        if region.State != MEM_COMMIT || region.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            address = end;
+            continue;
+        }
+        while address < end {
+            let want = (end - address).min(table.len());
+            let mut read = 0;
+            ReadProcessMemory(GetCurrentProcess(), address as *const _, table.as_mut_ptr().cast(), want, &mut read);
+            for at in (0..read.saturating_sub(15)).step_by(8) {
+                if u64::from_le_bytes(table[at..at+8].try_into().unwrap()) != u64::from(key) { continue; }
+                let obj = usize::from_le_bytes(table[at+8..at+16].try_into().unwrap());
+                if copy::<8>(obj).map(usize::from_le_bytes) == Some(vtable) && text_string(obj).is_some() {
+                    return Some(obj);
+                }
+            }
+            if want == table.len() { address += want - 8; } else { address = end; }
+        }
+    }
+    None
+}
+
+/// The text heap can contain separate locale/UI copies of the station label. Collect objects
+/// sharing the verified text vtable and exact donor label, including copies not in the key table.
+unsafe fn text_string(obj: usize) -> Option<String> {
+    let ptr = usize::from_le_bytes(copy::<8>(obj + 8)?);
+    let bytes = copy::<128>(ptr)?;
+    let end = bytes.iter().position(|&b| b == 0)?;
+    if end == 0 { return None; }
+    let value = std::str::from_utf8(&bytes[..end]).ok()?;
+    (!value.chars().any(char::is_control)).then(|| value.to_owned())
+}
+
+unsafe fn label_objects(model: usize, vault: bool) -> Vec<(usize, usize)> {
+    let original = rq(model + 8);
+    let table = rq(model);
+    let mut labels = vec![(model, original)];
+    let original_text = if vault { None } else { text_string(model) };
+    let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    let n = VirtualQuery(model as *const _, &mut region, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+    if n == 0 || region.State != MEM_COMMIT { return labels; }
+    let base = region.BaseAddress as usize;
+    let limit = base + region.RegionSize;
+    let allocation = region.AllocationBase;
+    // The localized string storage and objects share the game's text allocation, but the
+    // object copies may be in separate committed regions between the string and keyed object.
+    let mut start = base;
+    if VirtualQuery(original as *const _, &mut region, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0
+        && region.AllocationBase == allocation {
+        let before = region.BaseAddress as usize;
+        if before < base && limit - before <= 32 << 20 { start = before; }
+    }
+    let mut bytes = vec![0u8; 1 << 20];
+    while start < limit {
+        if VirtualQuery(start as *const _, &mut region, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 { break; }
+        let end = ((region.BaseAddress as usize) + region.RegionSize).min(limit);
+        if end <= start { break; }
+        if region.AllocationBase != allocation || region.State != MEM_COMMIT || region.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            start = end;
+            continue;
+        }
+        while start < end {
+            let want = (end - start).min(bytes.len());
+            let mut read = 0;
+            ReadProcessMemory(GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), want, &mut read);
+            for offset in (0..read.saturating_sub(15)).step_by(8) {
+                let obj = start + offset;
+                let vtable = usize::from_le_bytes(bytes[offset..offset+8].try_into().unwrap());
+                if obj == model || vtable != table { continue; }
+                let text = usize::from_le_bytes(bytes[offset+8..offset+16].try_into().unwrap());
+                if text != original && if vault { vault_text_obj(obj).is_none() }
+                    else { original_text.is_none() || text_string(obj) != original_text } { continue; }
+                labels.push((obj, text));
+            }
+            start += want;
+        }
+    }
+    labels
+}
+
+/// Keep the known key for the wheel's own resolver and redirect its verified language objects.
+pub unsafe fn prepare_name(text: &str) -> Result<usize, String> {
     let clone = CLONE.load(Ordering::SeqCst);
     if clone == 0 { return Err("no clone".into()); }
     let obj = find_text_obj(VAULT_KEY).ok_or("text object for The Vault not found")?;
     let buf = clone + NAME_OFF;
-    write_name(buf, text);
-    let old = rq(obj + 8);
-    if old != buf { TEXT_PTR_OLD.store(old, Ordering::SeqCst); }
     TEXT_OBJ.store(obj, Ordering::SeqCst);
-    wq(obj + 8, buf);
-    log(&format!("text obj {obj:#x} string pointer {old:#x} -> clone label buffer {buf:#x} (\"{text}\")"));
+    write_label_objects(obj, buf, text, true)?;
     Ok(buf)
+}
+
+unsafe fn write_label_objects(obj: usize, buf: usize, text: &str, vault: bool) -> Result<(), String> {
+    write_name(buf, text);
+    let mut written = LABELS_WRITTEN.lock().map_err(|e| e.to_string())?;
+    let count = written.len();
+    for (label, original) in label_objects(obj, vault) {
+        let field = AtomicUsize::from_ptr((label + 8) as *mut usize);
+        if field.compare_exchange(original, buf, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            written.push((label, original, buf));
+        }
+    }
+    log(&format!("text: {} verified station label object(s) -> \"{text}\" at {buf:#x}", written.len() - count));
+    Ok(())
+}
+
+pub unsafe fn restore_name() {
+    let Ok(mut written) = LABELS_WRITTEN.try_lock() else { return; };
+    for (obj, original, expected) in written.drain(..) {
+        if !crate::probe::readable(obj, 16) { continue; }
+        let field = AtomicUsize::from_ptr((obj + 8) as *mut usize);
+        let _ = field.compare_exchange(expected, original, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 pub unsafe fn write_name(buf: usize, text: &str) {
     let b = text.as_bytes(); let n = b.len().min(NAME_MAX - 1);
@@ -210,6 +418,51 @@ pub unsafe fn write_name(buf: usize, text: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dual_mode_keeps_two_dormant_wheel_rows() {
+        unsafe {
+            let mut radio = [0usize; 0x1000 / 8];
+            let mut table = [0usize; 6];
+            let r = radio.as_mut_ptr() as usize;
+            let rows = table.as_mut_ptr() as usize;
+            wq(r + O_TAB, rows);
+            wd(r + O_TAB_CNT, 2);
+            wd(rows, NAME_DONOR);
+            wd(rows + 4, 0x1234ab);
+            wq(rows + 8, 0xabcd);
+            wd(rows + 0x18, 0x914c61b6);
+            wd(rows + 0x1c, VAULT_KEY);
+            let other = second_row(r).unwrap();
+            assert_eq!((other.row, other.key, other.icon), (rows + 0x18, 0x1234ab, 0xabcd));
+            patch_ui(r).unwrap();
+            assert_eq!(rd(rows + 0x18), 0x914c61b6);
+            assert_eq!(rd(rows + 0x1c), VAULT_KEY);
+        }
+    }
+
+    #[test]
+    fn dual_mode_resolves_the_second_key_in_another_committed_region() {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        unsafe {
+            let allocation = VirtualAlloc(std::ptr::null(), 0x4000, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(allocation, 0);
+            let key_page = VirtualAlloc(allocation as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) as usize;
+            let vault_page = VirtualAlloc((allocation + 0x2000) as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_eq!((key_page, vault_page), (allocation, allocation + 0x2000));
+            let (model, text, vtable) = (key_page + 0x100, key_page + 0x200, 0x1234_5678);
+            wq(key_page, NAME_DONOR as usize);
+            wq(key_page + 8, model);
+            wq(model, vtable);
+            wq(model + 8, text);
+            let name = "嗨土泥地俱乐部电台\0".as_bytes();
+            std::ptr::copy_nonoverlapping(name.as_ptr(), text as *mut u8, name.len());
+            assert_eq!(secondary_model(NAME_DONOR, vtable, vault_page), Some(model));
+            assert_eq!(secondary_model(VAULT_KEY, vtable, vault_page), None);
+            assert_eq!(secondary_model(NAME_DONOR, vtable + 8, vault_page), None);
+            VirtualFree(allocation as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     /// find_text_scan (chunked ReadProcessMemory copies) sees an entry that crosses a chunk edge and one at the start of a
     /// later chunk, and finds nothing for a key that is not there.
     #[test]
@@ -218,10 +471,13 @@ mod tests {
             let size = 4usize << 20;
             let region = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
             assert_ne!(region, 0);
-            // a text object {vtable, char*} and its string, as set_name leaves them
+            // Two UI copies of the same localized label share the game text vtable.
             let (obj, text) = (region + 0x2000, region + 0x3000);
-            std::ptr::copy_nonoverlapping(b"Spotify\0".as_ptr(), text as *mut u8, 8);
+            let data = "藏金窟\0".as_bytes();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), text as *mut u8, data.len());
             wq(obj, 0x1234_5678); wq(obj + 8, text);
+            let second = obj + 0x30;
+            wq(second, 0x1234_5678); wq(second + 8, text);
             // entries {key, 0, obj}: the first spans the 1 MiB edge (last 8 bytes of chunk 0 and first 8 of chunk 1)
             let entry_a = region + (1 << 20) - 8;
             wd(entry_a, 0x00a1_b2c3); wd(entry_a + 4, 0); wq(entry_a + 8, obj);
@@ -230,6 +486,7 @@ mod tests {
             assert_eq!(find_text_scan(0x00a1_b2c3), Some(obj));
             assert_eq!(find_text_scan(0x00d4_e5f6), Some(obj));
             assert_eq!(find_text_scan(0x00ee_ee01), None);
+            assert_eq!(label_objects(obj, true), vec![(obj, text), (second, text)]);
             windows_sys::Win32::System::Memory::VirtualFree(region as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
         }
     }

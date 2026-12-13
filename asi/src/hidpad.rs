@@ -12,7 +12,7 @@
 //! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
 //! DualShock 4s are not read.
 use crate::log;
-use crate::pad::{B, DPAD_LEFT, X};
+use crate::pad::{A, B, LB, RB, X, Y};
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
@@ -43,9 +43,14 @@ fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
     let at = match (*report.first()?, bluetooth) { (0x01, false) => 8, (0x31, true) => 9, (0x01, true) => 5, _ => return None };
     let b = *report.get(at)?;
     let mut x = 0u16;
-    if matches!(b & 0x0f, 5..=7) { x |= DPAD_LEFT; } // left, with either diagonal (as XInput sets it)
+    x |= [1, 9, 8, 10, 2, 6, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0][(b & 0x0f) as usize];
+    if b & 0x20 != 0 { x |= A; }                     // Cross
     if b & 0x40 != 0 { x |= B; }                     // Circle
     if b & 0x10 != 0 { x |= X; }                     // Square
+    if b & 0x80 != 0 { x |= Y; }                     // Triangle
+    let shoulders = report.get(at + 1).copied().unwrap_or(0);
+    if shoulders & 1 != 0 { x |= LB; }
+    if shoulders & 2 != 0 { x |= RB; }
     Some(x)
 }
 
@@ -176,6 +181,7 @@ fn device_paths() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::pad::DPAD_LEFT;
     use super::*;
     use std::time::Duration;
 
@@ -197,15 +203,15 @@ mod tests {
     fn usb(b8: u8) -> Vec<u8> { let mut r = vec![0u8; 64]; r[0] = 0x01; r[8] = b8; r }
 
     #[test]
-    fn reads_the_three_buttons_from_a_usb_report() {
+    fn reads_the_dpad_and_face_buttons_from_a_usb_report() {
         assert_eq!(buttons(false, &usb(0x08)), Some(0));                       // hat centred, nothing pressed
         assert_eq!(buttons(false, &usb(0x06)), Some(DPAD_LEFT));               // left
-        assert_eq!(buttons(false, &usb(0x05)), Some(DPAD_LEFT));               // down-left
-        assert_eq!(buttons(false, &usb(0x07)), Some(DPAD_LEFT));               // up-left
-        assert_eq!(buttons(false, &usb(0x02)), Some(0));                       // right
+        assert_eq!(buttons(false, &usb(0x05)), Some(DPAD_LEFT | 2));           // down-left
+        assert_eq!(buttons(false, &usb(0x07)), Some(DPAD_LEFT | 1));           // up-left
+        assert_eq!(buttons(false, &usb(0x02)), Some(8));                       // right
         assert_eq!(buttons(false, &usb(0x06 | 0x40)), Some(DPAD_LEFT | B));    // left + Circle
         assert_eq!(buttons(false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
-        assert_eq!(buttons(false, &usb(0x08 | 0x20 | 0x80)), Some(0));         // Cross and Triangle are not used
+        assert_eq!(buttons(false, &usb(0x08 | 0x20 | 0x80)), Some(A | Y));     // Cross and Triangle
     }
 
     #[test]

@@ -4,9 +4,13 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/README.zh-CN.md
+!/vi_radio.toml
 !/LICENSE
 !/logo.png
 !/assets/
+/assets/music-radio.png
+/assets/music-radio.rgba
 !/docs/
 /docs/*
 !/docs/images/

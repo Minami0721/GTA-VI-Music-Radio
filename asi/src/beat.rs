@@ -9,7 +9,7 @@
 //! with a 0.3 gain) and published as BPM + the time of one beat on the QPC clock (seconds). dance.rs turns them into
 //! the fake stream's tempo (+0x360) and beat offset (+0x364).
 //! Unload: stop() waits for the thread; called from vi_link_stop before FreeLibrary.
-use crate::log;
+use crate::{log, player::Player};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,7 +20,6 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 const SR: u32 = 48000;
@@ -46,7 +45,8 @@ static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// The capture stopped for good after bugs of ours (run): nothing feeds the game any more, so link.rs must not lower
 /// Spotify (it would be heard nowhere); it is heard from the desktop instead.
 static DEAD: AtomicBool = AtomicBool::new(false);
-static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+static CAPTURE_PID: AtomicU32 = AtomicU32::new(0);
+static CAPTURE_PLAYER: AtomicU32 = AtomicU32::new(0);
 // An activation may finish after our 30s wait expires. Its callback owns the event and keeps unload blocked.
 static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
 // Once an activation is abandoned or finalized off-thread, COM cleanup may still execute DLL code after a count
@@ -55,14 +55,18 @@ static UNLOAD_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// Panics in the capture (lib.rs log_panics) restarted with a fresh tracker before it stops for good.
 const RESTARTS: u32 = 3;
 
-pub fn available() -> bool { CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst) }
+pub fn capture_pid() -> Option<u32> {
+    let pid = CAPTURE_PID.load(Ordering::SeqCst);
+    (pid != 0 && CAPTURE_PLAYER.load(Ordering::SeqCst) as usize == Player::active().index()
+        && !DEAD.load(Ordering::SeqCst)).then_some(pid)
+}
 
-struct CaptureReady<'a>(&'a AtomicBool);
+struct CaptureReady<'a>(&'a AtomicU32);
 impl<'a> CaptureReady<'a> {
-    fn new(ready: &'a AtomicBool) -> Self { ready.store(true, Ordering::SeqCst); Self(ready) }
+    fn new(ready: &'a AtomicU32, pid: u32) -> Self { ready.store(pid, Ordering::SeqCst); Self(ready) }
 }
 impl Drop for CaptureReady<'_> {
-    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+    fn drop(&mut self) { self.0.store(0, Ordering::SeqCst); }
 }
 
 fn activations_idle() -> bool { ACTIVATIONS.load(Ordering::SeqCst) == 0 }
@@ -102,7 +106,7 @@ pub fn start() {
     if t.is_some() { return; }
     STOP.store(false, Ordering::SeqCst);
     DEAD.store(false, Ordering::SeqCst);
-    CAPTURE_READY.store(false, Ordering::SeqCst);
+    CAPTURE_PID.store(0, Ordering::SeqCst);
     match std::thread::Builder::new().name("vi_radio beat".into()).spawn(run) {
         Ok(h) => { *t = Some(h); log("beat: thread started"); }
         Err(e) => log(&format!("beat: thread spawn failed: {e}")),
@@ -144,16 +148,24 @@ fn run() {
     let mut last_err = String::new();
     let mut announced = 0u32;
     let mut restarts = 0u32;
+    let mut selected = Player::active();
     while !STOP.load(Ordering::SeqCst) {
-        let Some(pid) = spotify_root() else {
-            if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
-            if !nap(2000) { break; }
+        let player = Player::active();
+        if selected != player {
+            selected = player;
+            dsp = Dsp::new();
+            BPM.store(0, Ordering::Relaxed);
+            announced = 0;
+        }
+        let Some(pid) = player.capture_root() else {
+            if announced != 1 { log(&format!("beat: {} is not running; waiting", player.name())); announced = 1; }
+            if !nap(500) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+        if announced != pid { log(&format!("beat: capturing {} audio (process tree of pid {pid})", player.name())); announced = pid; }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(player, pid, &mut dsp) })) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 if e != last_err { log(&format!("beat: capture error: {e}")); last_err = e; }
@@ -163,7 +175,7 @@ fn run() {
                 restarts += 1;
                 if restarts > RESTARTS {
                     DEAD.store(true, Ordering::SeqCst);
-                    log("beat: capture stopped after repeated bugs; Spotify is heard from the desktop, not through the game");
+                    log("beat: capture stopped after repeated errors; the player audio stays on the desktop");
                     break;
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
@@ -173,27 +185,6 @@ fn run() {
         }
     }
     unsafe { CoUninitialize(); }
-}
-
-/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
-fn spotify_root() -> Option<u32> {
-    let mut procs: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return None; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") {
-                procs.push((e.th32ProcessID, e.th32ParentProcessID));
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)
 }
 
 /// Shared by the waiting capture thread and the COM completion handler. A late callback still owns a valid event.
@@ -237,12 +228,12 @@ impl IAgileObject_Impl for Done_Impl {}
 struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: *const u8 }
 
 /// Capture until Spotify exits, an error happens or stop() is called.
-unsafe fn capture(pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture(player: Player, pid: u32, dsp: &mut Dsp) -> Result<(), String> {
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
     if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     let _close = Handles([ev, proc_h]); // also when a panic leaves capture_with (run restarts the capture)
-    capture_with(pid, proc_h as usize, ev as usize, dsp)
+    capture_with(player, pid, proc_h as usize, ev as usize, dsp)
 }
 
 /// Closes capture()'s handles on every way out of it.
@@ -251,7 +242,7 @@ impl Drop for Handles {
     fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture_with(player: Player, pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
     if ev == 0 { return Err("CreateEvent failed".into()); }
     let activation = Activation::new()?;
     let done = activation.event;
@@ -286,14 +277,16 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
-    let _ready = CaptureReady::new(&CAPTURE_READY); // cleared on errors, normal exit and panic
+    crate::inject::reset_capture();
+    CAPTURE_PLAYER.store(player.index() as u32, Ordering::SeqCst);
+    let _ready = CaptureReady::new(&CAPTURE_PID, pid); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
-    while !STOP.load(Ordering::SeqCst) {
-        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
+    while !STOP.load(Ordering::SeqCst) && Player::active() == player {
+        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: player process exited"); break; }
         WaitForSingleObject(ev as _, 100);
-        loop {
+        while Player::active() == player {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
             if n == 0 { break; }
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
@@ -369,14 +362,14 @@ mod recovery_tests {
 
     #[test]
     fn capture_readiness_clears_on_exit_and_panic() {
-        let ready = AtomicBool::new(false);
-        { let _running = CaptureReady::new(&ready); assert!(ready.load(Ordering::SeqCst)); }
-        assert!(!ready.load(Ordering::SeqCst));
+        let ready = AtomicU32::new(0);
+        { let _running = CaptureReady::new(&ready, 42); assert_eq!(ready.load(Ordering::SeqCst), 42); }
+        assert_eq!(ready.load(Ordering::SeqCst), 0);
         let _ = std::panic::catch_unwind(|| {
-            let _running = CaptureReady::new(&ready);
+            let _running = CaptureReady::new(&ready, 42);
             panic!("simulated capture failure");
         });
-        assert!(!ready.load(Ordering::SeqCst));
+        assert_eq!(ready.load(Ordering::SeqCst), 0);
     }
 
     #[test]

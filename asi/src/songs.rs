@@ -61,11 +61,9 @@ pub static EARLY_STATE: AtomicU32 = AtomicU32::new(0);
 unsafe fn ours_tuned() -> bool {
     let image = crate::image_base(); if image == 0 { return false; }
     let r = radio_object(image); if r == 0 { return false; }
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    if clone == 0 { return false; }
     let em = player_emitter(image, r);
-    if em == 0 { return current_station(r) == clone; }
-    let ours = rq(em + EM_STATION) == clone;
+    if em == 0 { return crate::setup::player_for(current_station(r)).is_some(); }
+    let ours = crate::setup::player_for(rq(em + EM_STATION)).is_some();
     if ours {
         let s = rd(em + EM_STATE);
         if s != 2 { EARLY.fetch_add(1, Ordering::Relaxed); EARLY_STATE.store(s, Ordering::Relaxed); }
@@ -112,14 +110,14 @@ pub unsafe fn set_song(title: &str, artist: &str) {
 pub unsafe fn install(image: usize) -> Result<(usize, usize, usize), String> {
     if TITLE_BUF.load(Ordering::SeqCst) != 0 { return Ok((TITLE_BUF.load(Ordering::SeqCst), ARTIST_BUF.load(Ordering::SeqCst), GEN.load(Ordering::SeqCst))); }
     let model = crate::setup::TEXT_OBJ.load(Ordering::SeqCst);
-    if model == 0 { return Err("no model text object (set_name has not run)".into()); }
-    // data: two text objects {vtable, char*} (+0, +0x10), the song generation (+0x40, zeroed by VirtualAlloc), two buffers
+    if model == 0 { return Err("no model text object (prepare_name has not run)".into()); }
+    // data: two text objects {vtable, char*}, the song generation (+0x40), and two song buffers
     let data = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if data == 0 { return Err("VirtualAlloc failed".into()); }
     let (tobj, aobj, tbuf, abuf) = (data, data + 0x10, data + 0x100, data + 0x100 + BUF_MAX);
     std::ptr::write_unaligned(tobj as *mut usize, rq(model)); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
     std::ptr::write_unaligned(aobj as *mut usize, rq(model)); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
-    write_buf(tbuf, "Spotify"); write_buf(abuf, "");
+    write_buf(tbuf, crate::player::Player::current().name()); write_buf(abuf, "");
     TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);

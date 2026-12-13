@@ -1,0 +1,15 @@
+# qqmusic, netease, both (two stations), or spotify. Restart after editing.
+player = "qqmusic"
+
+# keyboard_shortcuts = true
+# key_previous = "Ctrl+F7"
+# key_next = "Ctrl+F8"
+# key_pause = "Ctrl+F9"
+# album_art = true
+# pause_on_start = false
+# controller_skip = false
+# pad_previous = "DPadLeft+X"
+# pad_next = "DPadLeft+B"
+# pad_pause = "DPadLeft+Y"
+# world_radios = true
+# japanese_text = "original"

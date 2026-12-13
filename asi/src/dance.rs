@@ -70,7 +70,7 @@ unsafe extern "system" fn stream_for(global: usize, query: usize, ret: usize) ->
     let station_for: unsafe extern "system" fn(usize, usize) -> usize = std::mem::transmute(image + FN_STATION_FOR);
     let st = station_for(global, query);
     CALLS.fetch_add(1, Ordering::Relaxed);
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+    let clone = crate::setup::active_clone();
     let r0 = radio_object(image);
     if r0 != 0 && clone != 0 && current_station(r0) == clone {
         OURS_CUR_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -89,7 +89,7 @@ unsafe extern "system" fn station_stream(st: usize, ret: usize) -> usize {
     let image = crate::image_base();
     let si = SITES.len() + DIRECT.iter().position(|&a| image + a + 5 == ret).unwrap_or(0);
     SITE_ALL[si].fetch_add(1, Ordering::Relaxed);
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+    let clone = crate::setup::active_clone();
     let r0 = radio_object(image);
     if r0 != 0 && clone != 0 && current_station(r0) == clone { SITE_OURS[si].fetch_add(1, Ordering::Relaxed); }
     let orig: unsafe extern "system" fn(usize) -> usize = std::mem::transmute(image + FN_STATION_STREAM);
@@ -102,7 +102,7 @@ unsafe fn fake_or(st: usize, s: usize, si: usize) -> usize {
     let page = PAGE.load(Ordering::Relaxed);
     // our station always gets the fake: since item 3 it has a real carrier stream (inject.rs), whose song's beat grid
     // is not what the player hears
-    if page == 0 || st == 0 || st != crate::setup::CLONE.load(Ordering::Relaxed) { return s; }
+    if page == 0 || st == 0 || st != crate::setup::active_clone() { return s; }
     let r = radio_object(image);
     if r == 0 || !radio_on(r) { return 0; }
     if !MUSIC.load(Ordering::Relaxed) { NO_MUSIC.fetch_add(1, Ordering::Relaxed); return 0; }

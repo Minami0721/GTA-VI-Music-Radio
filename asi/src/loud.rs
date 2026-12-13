@@ -226,7 +226,7 @@ impl Loud {
         let kept = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
         let mut on = on;
         if !on {
-            log("loud: normalize_local_files = false: local files play as Spotify gives them");
+            log("loud: local-file normalization disabled");
         } else {
             let prefs = spotify_prefs().unwrap_or_default();
             if prefs.lines().any(|l| l.trim() == "audio.normalize_v2=false") {

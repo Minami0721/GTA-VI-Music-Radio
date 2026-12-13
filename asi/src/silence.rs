@@ -23,10 +23,11 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub const FN_CREATE_STREAM: usize = 0x245e150;
 pub(crate) const PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53]; // push r14; push rsi; push rdi; push rbp; push rbx
 const KEEP_RET: usize = 0;                                       // return address to pass through; 0 = block all
-const MAGIC: u64 = u64::from_le_bytes(*b"VIRSIL01");
+const MAGIC: u64 = u64::from_le_bytes(*b"VIRSIL02");
 // guard page layout
 const D_MAGIC: usize = 0x00; const D_CLONE: usize = 0x08; const D_KEEP: usize = 0x10; const D_CONT: usize = 0x18;
 const D_BLOCKED: usize = 0x20; const D_PASSED: usize = 0x28; const D_LAST: usize = 0x30; const CODE: usize = 0x40;
+const D_SECOND: usize = 0x38;
 static GUARD: AtomicUsize = AtomicUsize::new(0);
 
 /// cmp rcx,[clone]; jne tramp; mov rax,[keep]; cmp [rsp],rax; je pass; mov rax,[rsp]; mov [last],rax;
@@ -41,7 +42,10 @@ fn build_stub(page: usize) -> Vec<u8> {
     };
     let mut b: Vec<u8> = Vec::new();
     rip(&mut b, &[0x48, 0x3b, 0x0d], page + D_CLONE);          // cmp rcx, [rip+clone]
+    b.extend_from_slice(&[0x74, 0]); let je_clone = b.len() - 1;
+    rip(&mut b, &[0x48, 0x3b, 0x0d], page + D_SECOND);         // cmp rcx, [rip+second]
     b.extend_from_slice(&[0x75, 0]); let jne_at = b.len() - 1;  // jne tramp
+    b[je_clone] = (b.len() - (je_clone + 1)) as u8;
     rip(&mut b, &[0x48, 0x8b, 0x05], page + D_KEEP);           // mov rax, [rip+keep]
     b.extend_from_slice(&[0x48, 0x39, 0x04, 0x24]);             // cmp [rsp], rax
     b.extend_from_slice(&[0x74, 0]); let je_at = b.len() - 1;   // je pass
@@ -82,6 +86,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     if let Some(page) = existing_guard(site) {
         std::ptr::write_volatile((page + D_CLONE) as *mut u64, clone as u64);
         std::ptr::write_volatile((page + D_KEEP) as *mut u64, keep(image));
+        std::ptr::write_volatile((page + D_SECOND) as *mut u64, second());
         GUARD.store(page, Ordering::SeqCst);
         log(&format!("silence: guard already in place at {page:#x}, adopted (blocked {}, passed {}, last blocked from image+{:#x})",
             q(page + D_BLOCKED), q(page + D_PASSED), (q(page + D_LAST) as usize).wrapping_sub(image)));
@@ -89,7 +94,7 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     }
     let page = hook::near_page(image).ok_or("no free page near the image")?;
     let w = |off: usize, v: u64| std::ptr::write_volatile((page + off) as *mut u64, v);
-    w(D_MAGIC, MAGIC); w(D_CLONE, clone as u64); w(D_KEEP, keep(image));
+    w(D_MAGIC, MAGIC); w(D_CLONE, clone as u64); w(D_KEEP, keep(image)); w(D_SECOND, second());
     w(D_CONT, (site + PROLOGUE.len()) as u64); w(D_BLOCKED, 0); w(D_PASSED, 0); w(D_LAST, 0);
     let code = build_stub(page);
     std::ptr::copy_nonoverlapping(code.as_ptr(), (page + CODE) as *mut u8, code.len());
@@ -101,6 +106,8 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn second() -> u64 { crate::setup::SECOND_CLONE.load(Ordering::SeqCst).max(1) as u64 }
+
 /// Item 3 (inject.rs): while our audio goes through the game, the clone needs a real music stream (the carrier our
 /// hook overwrites). pass = true points the guard's compare at a value no station has (1), so every create passes;
 /// false = the clone again (block all). The clone is read back from setup::CLONE.
@@ -109,7 +116,10 @@ pub fn set_pass(pass: bool) {
     if page == 0 { return; }
     let clone = crate::setup::CLONE.load(Ordering::SeqCst);
     if clone == 0 { return; }
-    unsafe { std::ptr::write_volatile((page + D_CLONE) as *mut u64, if pass { 1 } else { clone as u64 }); }
+    unsafe {
+        std::ptr::write_volatile((page + D_CLONE) as *mut u64, if pass { 1 } else { clone as u64 });
+        std::ptr::write_volatile((page + D_SECOND) as *mut u64, if pass { 1 } else { second() });
+    }
     log(&format!("silence: guard {} our station's streams", if pass { "passes" } else { "blocks" }));
 }
 
