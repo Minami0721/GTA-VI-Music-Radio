@@ -6,6 +6,12 @@
 
 [下载 Windows 安装 ZIP](https://github.com/Minami0721/GTA-VI-Music-Radio/releases/latest)
 
+## 游戏截图
+
+![车载电台轮盘选中网易云音乐](docs/images/netease-music-radio.png)
+
+![车载电台轮盘选中 QQ 音乐](docs/images/qq-music-radio.png)
+
 ## 安装
 
 1. 确认使用 Windows 11，以及原版支持的 GTA VI Xbox Series 游戏版本 **1.0.2.1** 和 ASI 加载器。

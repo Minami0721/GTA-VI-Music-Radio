@@ -12,6 +12,12 @@ Play QQ Music, NetEase Cloud Music, or Spotify through GTA VI's car radio. The m
 - See the current title and artist on the radio wheel. QQ Music and NetEase Music have their own station icons.
 - Use configurable keyboard shortcuts, Xbox controller combinations, or DualSense combinations to skip tracks and play or pause.
 
+## Screenshots
+
+![NetEase Music selected on the in-game radio wheel](docs/images/netease-music-radio.png)
+
+![QQ Music selected on the in-game radio wheel](docs/images/qq-music-radio.png)
+
 ## Install
 
 1. Use Windows 11, the GTA VI Xbox Series build **1.0.2.1**, and a compatible ASI loader.
